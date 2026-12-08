@@ -1,0 +1,32 @@
+services:
+  - type: web
+    name: cow-voice-agent
+    runtime: python
+    plan: free
+    buildCommand: pip install -r requirements.txt
+    startCommand: uvicorn server:app --host 0.0.0.0 --port $PORT --proxy-headers --forwarded-allow-ips='*'
+    healthCheckPath: /healthz
+    envVars:
+      - key: PYTHON_VERSION
+        value: 3.12.8
+      - key: REQUIRE_AUTH          # the app refuses to start without sign-in configured
+        value: "1"
+      - key: ALLOWED_EMAIL_DOMAIN
+        value: accelance.io
+      - key: AZURE_VOICELIVE_ENDPOINT
+        value: https://bayeropenai.services.ai.azure.com/
+      - key: AZURE_VOICELIVE_MODEL
+        value: gpt-4o-mini
+      # Secrets: set these in the Render dashboard, never in this file.
+      - key: AZURE_OPENAI_API_KEY
+        sync: false
+      - key: MS_TENANT_ID
+        sync: false
+      - key: MS_CLIENT_ID
+        sync: false
+      - key: MS_CLIENT_SECRET
+        sync: false
+      - key: SESSION_SECRET
+        generateValue: true
+      - key: PUBLIC_URL            # e.g. https://cow-voice-agent.onrender.com
+        sync: false

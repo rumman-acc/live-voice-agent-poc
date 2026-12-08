@@ -1,0 +1,122 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Accelance Voice Agent</title>
+<style>
+  :root { --bg:#0f1420; --card:#171e2e; --fg:#e8ecf4; --mut:#8a94a8; --acc:#5b8cff; --ok:#3ecf8e; --bad:#ff6b6b; }
+  * { box-sizing:border-box; }
+  body { margin:0; font:16px/1.5 system-ui,Segoe UI,sans-serif; background:var(--bg); color:var(--fg);
+         display:flex; justify-content:center; min-height:100vh; }
+  main { width:min(720px,100%); padding:24px 16px; display:flex; flex-direction:column; gap:16px; }
+  h1 { margin:0; font-size:20px; }
+  .bar { display:flex; align-items:center; gap:12px; flex-wrap:wrap; }
+  button { background:var(--acc); color:#fff; border:0; border-radius:999px; padding:12px 24px; font-size:16px; cursor:pointer; }
+  button.stop { background:var(--bad); }
+  button:disabled { opacity:.5; cursor:default; }
+  .pill { font-size:13px; color:var(--mut); border:1px solid #2a3350; border-radius:999px; padding:4px 12px; }
+  .pill b { color:var(--fg); font-weight:600; }
+  #state[data-s=listening] b { color:var(--ok); } #state[data-s=speaking] b { color:var(--acc); }
+  #log { background:var(--card); border-radius:12px; padding:16px; flex:1; min-height:360px; max-height:65vh; overflow:auto; display:flex; flex-direction:column; gap:10px; }
+  .m { max-width:85%; padding:8px 12px; border-radius:12px; white-space:pre-wrap; }
+  .u { align-self:flex-end; background:#27427f; } .a { align-self:flex-start; background:#232c43; }
+  .m.live { opacity:.7; } .sys { align-self:center; color:var(--mut); font-size:13px; }
+  .empty { color:var(--mut); text-align:center; margin:auto; }
+</style>
+</head>
+<body>
+<main>
+  <h1>Accelance Voice Agent</h1>
+  <div class="bar">
+    <button id="btn">Start conversation</button>
+    <span class="pill" id="state" data-s="idle">State: <b>idle</b></span>
+    <span class="pill">Response latency: <b id="lat">–</b></span>
+  </div>
+  <div id="log"><div class="empty">Press start, allow the microphone, and just talk. Use headphones for the best result.</div></div>
+</main>
+<script>
+const $ = s => document.querySelector(s);
+const btn = $('#btn'), logEl = $('#log');
+let ignoreAudio = false, loud = 0, ws, ctx, stream, node, nextTime = 0, sources = [], liveEl = null, tStop = 0, gotFirst = false, active = false;
+
+function setState(s){ const e=$('#state'); e.dataset.s=(s==='hearing you'?'listening':s); e.innerHTML='State: <b>'+s+'</b>'; }
+function add(cls, text){ const e=logEl.querySelector('.empty'); if(e) e.remove();
+  const d=document.createElement('div'); d.className='m '+cls; d.textContent=text; logEl.appendChild(d); logEl.scrollTop=logEl.scrollHeight; return d; }
+
+const worklet = `
+class Cap extends AudioWorkletProcessor {
+  constructor(){ super(); this.buf=[]; this.n=0; }
+  process(inp){ const c=inp[0][0]; if(!c) return true;
+    const o=new Int16Array(c.length);
+    for(let i=0;i<c.length;i++){ const s=Math.max(-1,Math.min(1,c[i])); o[i]=s<0?s*32768:s*32767; }
+    this.port.postMessage(o.buffer,[o.buffer]); return true; }
+}
+registerProcessor('cap',Cap);`;
+
+const b64 = buf => { let s='',b=new Uint8Array(buf); for(let i=0;i<b.length;i+=0x8000) s+=String.fromCharCode.apply(null,b.subarray(i,i+0x8000)); return btoa(s); };
+
+// Barge-in: the server's speech-aware VAD cancels the reply; here we silence the speaker and drop in-flight audio.
+function interrupt(){
+  stopPlayback(); ignoreAudio = true; liveEl = null;
+  setState('hearing you');
+}
+function stopPlayback(){ sources.forEach(s=>{ try{s.stop();}catch{} }); sources=[]; nextTime=0; }
+
+function play(b64pcm){
+  const raw=atob(b64pcm), n=raw.length>>1, f=new Float32Array(n);
+  for(let i=0;i<n;i++){ let v=raw.charCodeAt(2*i)|(raw.charCodeAt(2*i+1)<<8); if(v>=32768) v-=65536; f[i]=v/32768; }
+  const ab=ctx.createBuffer(1,n,24000); ab.copyToChannel(f,0);
+  const src=ctx.createBufferSource(); src.buffer=ab; src.connect(ctx.destination);
+  nextTime=Math.max(nextTime, ctx.currentTime+0.02); src.start(nextTime); nextTime+=ab.duration;
+  sources.push(src); src.onended=()=>{ sources=sources.filter(x=>x!==src); if(!sources.length && active) setState('listening'); };
+}
+
+function onEvent(ev){
+  switch(ev.type){
+    case 'session.updated': setState('listening'); break;
+    case 'input_audio_buffer.speech_started': interrupt(); break;
+    case 'input_audio_buffer.speech_stopped': tStop=performance.now(); gotFirst=false; setState('thinking'); break;
+    case 'conversation.item.input_audio_transcription.completed': if(ev.transcript?.trim()) add('u', ev.transcript.trim()); break;
+    case 'response.created': liveEl=null; ignoreAudio=false; break;
+    case 'response.audio.delta':
+      if(ignoreAudio) break;
+      if(!gotFirst){ gotFirst=true; if(tStop) $('#lat').textContent=Math.round(performance.now()-tStop)+' ms'; }
+      setState('speaking'); play(ev.delta); break;
+    case 'response.audio_transcript.delta':
+      if(ignoreAudio) break;
+      if(!liveEl) liveEl=add('a live',''); liveEl.textContent+=ev.delta; logEl.scrollTop=logEl.scrollHeight; break;
+    case 'response.audio_transcript.done':
+      if(liveEl){ liveEl.textContent=ev.transcript; liveEl.classList.remove('live'); liveEl=null; } break;
+    case 'error': add('sys','Error: '+(ev.error?.message||JSON.stringify(ev))); break;
+  }
+}
+
+async function start(){
+  btn.disabled=true;
+  try{
+    ctx=new AudioContext({sampleRate:24000});
+    stream=await navigator.mediaDevices.getUserMedia({audio:{channelCount:1,echoCancellation:true,noiseSuppression:true}});
+    await ctx.audioWorklet.addModule(URL.createObjectURL(new Blob([worklet],{type:'application/javascript'})));
+    node=new AudioWorkletNode(ctx,'cap'); ctx.createMediaStreamSource(stream).connect(node);
+    ws=new WebSocket((location.protocol==='https:'?'wss://':'ws://')+location.host+'/ws');
+    ws.onopen=()=>{ active=true; setState('connecting'); btn.textContent='End conversation'; btn.classList.add('stop'); btn.disabled=false; };
+    node.port.onmessage=e=>{
+      if(ws.readyState!==1) return;
+      ws.send(JSON.stringify({type:'input_audio_buffer.append',audio:b64(e.data)}));
+    };
+    ws.onmessage=e=>onEvent(JSON.parse(e.data));
+    ws.onclose=()=>stop();
+  }catch(err){ add('sys','Could not start: '+err.message); stop(); }
+}
+
+function stop(){
+  active=false; stopPlayback();
+  try{ ws&&ws.close(); }catch{}; try{ stream&&stream.getTracks().forEach(t=>t.stop()); }catch{}; try{ ctx&&ctx.close(); }catch{};
+  ws=ctx=stream=node=null; setState('idle'); btn.textContent='Start conversation'; btn.classList.remove('stop'); btn.disabled=false;
+}
+
+btn.onclick=()=> active ? stop() : start();
+</script>
+</body>
+</html>
