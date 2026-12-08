@@ -11,8 +11,6 @@ services:
         value: 3.12.8
       - key: REQUIRE_AUTH          # the app refuses to start without sign-in configured
         value: "1"
-      - key: ALLOWED_EMAIL_DOMAIN
-        value: accelance.io
       - key: AZURE_VOICELIVE_ENDPOINT
         value: https://bayeropenai.services.ai.azure.com/
       - key: AZURE_VOICELIVE_MODEL
@@ -20,13 +18,9 @@ services:
       # Secrets: set these in the Render dashboard, never in this file.
       - key: AZURE_OPENAI_API_KEY
         sync: false
-      - key: MS_TENANT_ID
+      - key: APP_USERNAME          # the fixed login you choose
         sync: false
-      - key: MS_CLIENT_ID
-        sync: false
-      - key: MS_CLIENT_SECRET
+      - key: APP_PASSWORD
         sync: false
       - key: SESSION_SECRET
         generateValue: true
-      - key: PUBLIC_URL            # e.g. https://cow-voice-agent.onrender.com
-        sync: false

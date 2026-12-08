@@ -17,7 +17,9 @@ from dotenv import load_dotenv
 from cardflow import CardFlow, extract_digits
 from fastapi import FastAPI, WebSocket, WebSocketDisconnect
 from authlib.integrations.starlette_client import OAuth
-from fastapi.responses import FileResponse, JSONResponse, PlainTextResponse, RedirectResponse
+import hmac
+from urllib.parse import parse_qs
+from fastapi.responses import FileResponse, HTMLResponse, JSONResponse, PlainTextResponse, RedirectResponse
 from fastapi import Request
 from starlette.middleware.sessions import SessionMiddleware
 
@@ -172,17 +174,23 @@ SESSION_SECRET = os.getenv("SESSION_SECRET", "")
 PUBLIC_URL = os.getenv("PUBLIC_URL", "").rstrip("/")
 ALLOWED_DOMAIN = os.getenv("ALLOWED_EMAIL_DOMAIN", "accelance.io").lower().lstrip("@")
 REQUIRE_AUTH = os.getenv("REQUIRE_AUTH") == "1"
-AUTH_ON = bool(MS_CLIENT_ID)
-if REQUIRE_AUTH and not all([MS_TENANT, MS_CLIENT_ID, MS_CLIENT_SECRET, SESSION_SECRET, PUBLIC_URL]):
+APP_USERNAME = os.getenv("APP_USERNAME", "")
+APP_PASSWORD = os.getenv("APP_PASSWORD", "")
+PASSWORD_AUTH = bool(APP_USERNAME and APP_PASSWORD)     # one fixed login, set through environment variables
+ENTRA_AUTH = bool(MS_CLIENT_ID) and not PASSWORD_AUTH
+AUTH_ON = PASSWORD_AUTH or ENTRA_AUTH
+if REQUIRE_AUTH:
     # Fail closed: a deployed instance must never start without sign-in.
-    raise RuntimeError("REQUIRE_AUTH=1 but MS_TENANT_ID, MS_CLIENT_ID, MS_CLIENT_SECRET, SESSION_SECRET or PUBLIC_URL is missing")
+    entra_ok = all([MS_TENANT, MS_CLIENT_ID, MS_CLIENT_SECRET, PUBLIC_URL])
+    if not SESSION_SECRET or not (PASSWORD_AUTH or entra_ok):
+        raise RuntimeError("REQUIRE_AUTH=1 needs SESSION_SECRET and either APP_USERNAME + APP_PASSWORD or the MS_* settings")
 
 app = FastAPI(docs_url=None, redoc_url=None, openapi_url=None)
 app.add_middleware(SessionMiddleware, secret_key=SESSION_SECRET or os.urandom(32).hex(),
                    https_only=REQUIRE_AUTH, same_site="lax", max_age=8 * 3600)
 
 oauth = OAuth()
-if AUTH_ON:
+if ENTRA_AUTH:
     oauth.register(
         name="ms", client_id=MS_CLIENT_ID, client_secret=MS_CLIENT_SECRET,
         server_metadata_url=f"https://login.microsoftonline.com/{MS_TENANT}/v2.0/.well-known/openid-configuration",
@@ -198,11 +206,56 @@ async def healthz():
     return PlainTextResponse("ok")
 
 
+LOGIN_PAGE = """<!DOCTYPE html><html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
+<title>Sign in</title><style>
+body{margin:0;min-height:100vh;display:grid;place-items:center;background:#0f1420;color:#e8ecf4;font:16px system-ui,Segoe UI,sans-serif}
+form{background:#171e2e;padding:28px;border-radius:14px;width:min(340px,90vw);display:flex;flex-direction:column;gap:12px}
+h1{margin:0 0 4px;font-size:20px}input{padding:11px;border-radius:8px;border:1px solid #2a3350;background:#0f1420;color:#e8ecf4;font-size:16px}
+button{padding:12px;border:0;border-radius:999px;background:#5b8cff;color:#fff;font-size:16px;cursor:pointer}.e{color:#ff8a8a;font-size:14px;min-height:18px}
+</style></head><body><form method="post" action="/login"><h1>Voice Agent</h1>
+<input name="username" placeholder="Username" autocomplete="username" autofocus required>
+<input name="password" type="password" placeholder="Password" autocomplete="current-password" required>
+<div class="e">__ERR__</div><button>Sign in</button></form></body></html>"""
+
+_fails: dict = {}   # ip -> (count, locked_until): slows down password guessing
+
+
+def _client_ip(request: Request) -> str:
+    return (request.headers.get("x-forwarded-for", "").split(",")[0].strip()
+            or (request.client.host if request.client else "?"))
+
+
 @app.get("/login")
 async def login(request: Request):
     if not AUTH_ON:
         return RedirectResponse("/")
+    if PASSWORD_AUTH:
+        return HTMLResponse(LOGIN_PAGE.replace("__ERR__", ""))
     return await oauth.ms.authorize_redirect(request, f"{PUBLIC_URL or str(request.base_url).rstrip('/')}/auth/callback")
+
+
+@app.post("/login")
+async def login_submit(request: Request):
+    if not PASSWORD_AUTH:
+        return RedirectResponse("/", status_code=303)
+    ip = _client_ip(request)
+    count, locked_until = _fails.get(ip, (0, 0.0))
+    if locked_until > time.time():
+        return HTMLResponse(LOGIN_PAGE.replace("__ERR__", "Too many attempts. Try again in a minute."), status_code=429)
+    form = parse_qs((await request.body()).decode("utf-8", "ignore"))
+    user = (form.get("username") or [""])[0]
+    pwd = (form.get("password") or [""])[0]
+    ok_user = hmac.compare_digest(user.encode(), APP_USERNAME.encode())
+    ok_pwd = hmac.compare_digest(pwd.encode(), APP_PASSWORD.encode())
+    if ok_user and ok_pwd:
+        _fails.pop(ip, None)
+        request.session["user"] = APP_USERNAME
+        return RedirectResponse("/", status_code=303)
+    count += 1
+    _fails[ip] = (count, time.time() + 60 if count >= 5 else 0.0)
+    if count >= 5:
+        _fails[ip] = (0, time.time() + 60)
+    return HTMLResponse(LOGIN_PAGE.replace("__ERR__", "Wrong username or password."), status_code=401)
 
 
 @app.get("/auth/callback")
